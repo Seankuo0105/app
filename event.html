@@ -158,6 +158,8 @@
         
         const MAX_DIGS_PER_FRAME = 60; // For Async chunking
         const BOAR_SCAN_RADIUS = 10; 
+        const MIN_ZOOM = 0.4;
+        const MAX_ZOOM = 2.0;
 
         // Cell States
         const ST_HIDDEN = 0;
@@ -177,6 +179,7 @@
             coins: 0,
             cameraX: 0,
             cameraY: 0,
+            zoom: 1,
             isGameOver: false,
             firstClick: true,
             lastTime: performance.now(),
@@ -185,6 +188,7 @@
 
         let cellStates = new Map(); 
         let safeZones = new Set();  
+        let playerFlags = new Set(); // Track player-placed flags for wrong-flag detection
         let loots = []; 
         let boars = []; 
         let nextLootId = 0;
@@ -207,6 +211,40 @@
         const tutSubtext = document.getElementById('tutorial-subtext');
         const gameOverModal = document.getElementById('game-over-modal');
         const modalContent = document.getElementById('modal-content');
+
+        // Helper: current visible world bounds based on camera & zoom
+        function getVisibleWorldBounds(margin = 0) {
+            const halfW = canvas.width / 2;
+            const halfH = canvas.height / 2;
+            const minX = (-halfW - state.cameraX) / state.zoom + margin;
+            const maxX = (halfW - state.cameraX) / state.zoom - margin;
+            const minY = (-halfH - state.cameraY) / state.zoom + margin;
+            const maxY = (halfH - state.cameraY) / state.zoom - margin;
+            return {
+                minX, maxX, minY, maxY,
+                centerX: (minX + maxX) / 2,
+                centerY: (minY + maxY) / 2
+            };
+        }
+
+        function isInsideViewport(wx, wy, margin = 0) {
+            const b = getVisibleWorldBounds(margin);
+            return wx >= b.minX && wx <= b.maxX && wy >= b.minY && wy <= b.maxY;
+        }
+
+        function applyZoom(newZoom, pivotX = canvas.width / 2, pivotY = canvas.height / 2) {
+            const clamped = Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, newZoom));
+            if (Math.abs(clamped - state.zoom) < 0.0001) return;
+
+            const halfW = canvas.width / 2;
+            const halfH = canvas.height / 2;
+            const worldX = (pivotX - halfW - state.cameraX) / state.zoom;
+            const worldY = (pivotY - halfH - state.cameraY) / state.zoom;
+
+            state.zoom = clamped;
+            state.cameraX = pivotX - halfW - worldX * state.zoom;
+            state.cameraY = pivotY - halfH - worldY * state.zoom;
+        }
 
         function hashCoord(x, y) {
             let h = Math.imul(x ^ 0x55555555, 0x517cc1b7);
@@ -312,6 +350,7 @@
                 const key = `${x},${y}`;
 
                 cellStates.set(key, ST_REVEALED); 
+                playerFlags.delete(key);
                 processed++;
 
                 let content = forceMine ? TYPE_MINE : getCellContent(x, y);
@@ -364,8 +403,10 @@
             
             if (st === ST_HIDDEN) {
                 cellStates.set(key, ST_FLAGGED);
+                playerFlags.add(key);
             } else if (st === ST_FLAGGED) {
                 cellStates.set(key, ST_HIDDEN);
+                playerFlags.delete(key);
             }
         }
         
@@ -393,6 +434,20 @@
                 }
             }
             return {x: bx+2, y: by+2, k: `${bx+2},${by+2}`};
+        }
+
+        function hasWrongPlayerFlagNear(cx, cy, radius = 3) {
+            for (let dx = -radius; dx <= radius; dx++) {
+                for (let dy = -radius; dy <= radius; dy++) {
+                    const fx = cx + dx;
+                    const fy = cy + dy;
+                    const fk = `${fx},${fy}`;
+                    if (playerFlags.has(fk) && cellStates.get(fk) === ST_FLAGGED && getCellContent(fx, fy) !== TYPE_MINE) {
+                        return true;
+                    }
+                }
+            }
+            return false;
         }
 
         class Boar {
@@ -493,61 +548,90 @@
                 return false;
             }
 
+            // Backend-peeking AI with 1/10 chance to step on a mine if a wrong player flag is nearby
             performSmartScan() {
                 const bx = Math.floor(this.x / CELL_SIZE);
                 const by = Math.floor(this.y / CELL_SIZE);
-                
-                let possibleMoves = [];
+                const vb = getVisibleWorldBounds();
+                const vcx = Math.floor(vb.centerX / CELL_SIZE);
+                const vcy = Math.floor(vb.centerY / CELL_SIZE);
 
-                for(let dx = -BOAR_SCAN_RADIUS; dx <= BOAR_SCAN_RADIUS; dx++) {
-                    for(let dy = -BOAR_SCAN_RADIUS; dy <= BOAR_SCAN_RADIUS; dy++) {
-                        let cx = bx + dx, cy = by + dy;
-                        if (cellStates.get(`${cx},${cy}`) === ST_REVEALED) {
-                            let adjMines = getAdjacentMines(cx, cy);
-                            if (adjMines > 0) {
-                                let hiddenCount = 0, flagCount = 0;
-                                let hiddenCells = [];
-                                
-                                for(let nx = -1; nx <= 1; nx++) {
-                                    for(let ny = -1; ny <= 1; ny++) {
-                                        if(nx===0 && ny===0) continue;
-                                        let nk = `${cx+nx},${cy+ny}`;
-                                        let nSt = cellStates.get(nk) || 0;
-                                        let res = globalBoarReservations.get(nk);
+                const inViewCandidates = [];
+                const localCandidates = [];
+                const frontierMines = [];
+                const seen = new Set();
 
-                                        if (nSt === ST_FLAGGED || res === 'FLAG') {
-                                            flagCount++;
-                                        } else if (nSt === ST_HIDDEN && res !== 'DIG' && res !== 'DIG_MINE') {
-                                            hiddenCount++;
-                                            hiddenCells.push({x: cx+nx, y: cy+ny});
-                                        }
-                                    }
-                                }
+                const scanCenter = (ox, oy) => {
+                    for (let dx = -BOAR_SCAN_RADIUS; dx <= BOAR_SCAN_RADIUS; dx++) {
+                        for (let dy = -BOAR_SCAN_RADIUS; dy <= BOAR_SCAN_RADIUS; dy++) {
+                            const cx = ox + dx;
+                            const cy = oy + dy;
+                            const key = `${cx},${cy}`;
+                            if (seen.has(key)) continue;
+                            seen.add(key);
 
-                                if (hiddenCount > 0) {
-                                    if (flagCount === adjMines) {
-                                        possibleMoves.push({ action: 'dig', cell: hiddenCells[0] });
-                                    } 
-                                    else if (flagCount + hiddenCount === adjMines) {
-                                        possibleMoves.push({ action: 'flag', cell: hiddenCells[0] });
+                            if ((cellStates.get(key) || ST_HIDDEN) !== ST_HIDDEN) continue;
+                            if (globalBoarReservations.has(key)) continue;
+
+                            // Must be a frontier cell (adjacent to ST_REVEALED)
+                            let isFrontier = false;
+                            for (let nx = -1; nx <= 1 && !isFrontier; nx++) {
+                                for (let ny = -1; ny <= 1; ny++) {
+                                    if (nx === 0 && ny === 0) continue;
+                                    if (cellStates.get(`${cx + nx},${cy + ny}`) === ST_REVEALED) {
+                                        isFrontier = true;
+                                        break;
                                     }
                                 }
                             }
+                            if (!isFrontier) continue;
+
+                            const isMine = getCellContent(cx, cy) === TYPE_MINE;
+                            const cellObj = { x: cx, y: cy, isMine };
+                            if (isMine) frontierMines.push(cellObj);
+
+                            const wx = cx * CELL_SIZE + CELL_SIZE / 2;
+                            const wy = cy * CELL_SIZE + CELL_SIZE / 2;
+                            if (isInsideViewport(wx, wy)) {
+                                inViewCandidates.push(cellObj);
+                            } else {
+                                localCandidates.push(cellObj);
+                            }
                         }
+                    }
+                };
+
+                scanCenter(bx, by);
+                if (inViewCandidates.length === 0) {
+                    scanCenter(vcx, vcy);
+                }
+
+                const pool = inViewCandidates.length > 0 ? inViewCandidates : localCandidates;
+                if (pool.length === 0) return false;
+
+                const chosen = pool[Math.floor(Math.random() * pool.length)];
+
+                // Check for wrong player flag within 3 cells of boar or target
+                const misledByWrongFlag = hasWrongPlayerFlagNear(bx, by, 3) || hasWrongPlayerFlagNear(chosen.x, chosen.y, 3);
+                if (misledByWrongFlag && Math.random() < 0.1) {
+                    const mineCell = chosen.isMine
+                        ? chosen
+                        : (frontierMines.length > 0 ? frontierMines[Math.floor(Math.random() * frontierMines.length)] : null);
+                    if (mineCell) {
+                        this.setGridTarget(mineCell, 'dig');
+                        return true;
                     }
                 }
 
-                if (possibleMoves.length > 0) {
-                    let move = possibleMoves[Math.floor(Math.random() * possibleMoves.length)];
-                    this.setGridTarget(move.cell, move.action);
-                    return true;
-                }
-                return false;
+                // Peek directly at backend content: 100% accurate
+                this.setGridTarget(chosen, chosen.isMine ? 'flag' : 'dig');
+                return true;
             }
 
             searchForLoot() {
                 let nearestDist = Infinity;
                 let bestTarget = null;
+                const vb = getVisibleWorldBounds();
 
                 for (let loot of loots) {
                     let resKey = `loot_${loot.id}`;
@@ -555,13 +639,15 @@
 
                     let lx = loot.x * CELL_SIZE + CELL_SIZE/2;
                     let ly = loot.y * CELL_SIZE + CELL_SIZE/2;
-                    let dist = Math.hypot(lx - this.x, ly - this.y);
+                    let distBoar = Math.hypot(lx - this.x, ly - this.y);
+                    let distView = Math.hypot(lx - vb.centerX, ly - vb.centerY);
+                    let inView = isInsideViewport(lx, ly);
                     
-                    if (dist > BOAR_SCAN_RADIUS * CELL_SIZE) continue;
+                    if (distBoar > BOAR_SCAN_RADIUS * CELL_SIZE && !inView && distView > BOAR_SCAN_RADIUS * CELL_SIZE) continue;
                     
                     if (loot.type === 'heart' && state.hp >= MAX_HP) continue; 
                     
-                    let adjustedDist = dist - (loot.type === 'heart' ? 1000 : 0);
+                    let adjustedDist = distBoar - (loot.type === 'heart' ? 1000 : 0) - (inView ? 300 : 0);
 
                     if (adjustedDist < nearestDist) {
                         nearestDist = adjustedDist;
@@ -619,6 +705,21 @@
                     if (state.firstClick) return;
                     
                     if (this.checkRescue()) return;
+
+                    // Naturally follow player's viewport if outside visible area
+                    if (!isInsideViewport(this.x, this.y, 24)) {
+                        const vb = getVisibleWorldBounds(48);
+                        const spanX = Math.max(0, vb.maxX - vb.minX);
+                        const spanY = Math.max(0, vb.maxY - vb.minY);
+                        this.target = {
+                            x: vb.minX + Math.random() * spanX,
+                            y: vb.minY + Math.random() * spanY,
+                            isWorldPos: true
+                        };
+                        this.state = 'following';
+                        return;
+                    }
+
                     if (this.searchForLoot()) return;
                     if (this.performSmartScan()) return;
 
@@ -627,7 +728,7 @@
                     if (Math.random() < 0.05) this.facingRight = !this.facingRight;
                 } 
                 
-                if (['moving', 'fetching', 'fetching_heart', 'running_to_rescue'].includes(this.state)) {
+                if (['moving', 'fetching', 'fetching_heart', 'running_to_rescue', 'following'].includes(this.state)) {
                     
                     let tx, ty;
                     if (this.state === 'running_to_rescue') {
@@ -638,6 +739,9 @@
                         }
                         tx = this.rescueTarget.x;
                         ty = this.rescueTarget.y;
+                    } else if (this.state === 'following') {
+                        tx = this.target.x;
+                        ty = this.target.y;
                     } else if (this.target.isGrid) {
                         tx = this.target.x * CELL_SIZE + CELL_SIZE/2;
                         ty = this.target.y * CELL_SIZE + CELL_SIZE/2;
@@ -657,6 +761,7 @@
                     
                     let speedMult = 1;
                     if (this.isTutorial) speedMult = 1.5;
+                    if (this.state === 'following') speedMult = 1.6;
                     if (['fetching_heart', 'running_to_rescue'].includes(this.state)) speedMult = 2.0;
                     
                     const step = this.speed * (dt / 1000) * speedMult; 
@@ -668,7 +773,10 @@
                         this.x = tx;
                         this.y = ty;
                         
-                        if (this.state === 'fetching_heart') {
+                        if (this.state === 'following') {
+                            this.target = null;
+                            this.state = 'idle';
+                        } else if (this.state === 'fetching_heart') {
                             const idx = loots.indexOf(this.target);
                             if (idx > -1) loots.splice(idx, 1);
                             
@@ -745,7 +853,7 @@
                 ctx.save();
                 ctx.translate(this.x, this.y);
                 
-                if (['moving', 'fetching', 'fetching_heart', 'running_to_rescue'].includes(this.state)) {
+                if (['moving', 'fetching', 'fetching_heart', 'running_to_rescue', 'following'].includes(this.state)) {
                     const bounce = Math.sin(Date.now() / 80) * 5;
                     ctx.translate(0, bounce);
                 }
@@ -794,8 +902,8 @@
         }
 
         function getGridCoords(clientX, clientY) {
-            const worldX = clientX - canvas.width / 2 - state.cameraX;
-            const worldY = clientY - canvas.height / 2 - state.cameraY;
+            const worldX = (clientX - canvas.width / 2 - state.cameraX) / state.zoom;
+            const worldY = (clientY - canvas.height / 2 - state.cameraY) / state.zoom;
             return { 
                 x: Math.floor(worldX / CELL_SIZE), 
                 y: Math.floor(worldY / CELL_SIZE),
@@ -804,10 +912,22 @@
             };
         }
 
-        let isDragging = false, pointerMoved = false;
+        const activePointers = new Map();
+        let isDragging = false, pointerMoved = false, isPinching = false, lastPinchDist = 0;
         let dragStartX = 0, dragStartY = 0, camStartX = 0, camStartY = 0;
 
         canvas.addEventListener('pointerdown', (e) => {
+            activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+
+            if (activePointers.size === 2) {
+                isPinching = true;
+                isDragging = false;
+                pointerMoved = true;
+                const pts = Array.from(activePointers.values());
+                lastPinchDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+                return;
+            }
+
             isDragging = true;
             pointerMoved = false;
             dragStartX = e.clientX;
@@ -817,6 +937,22 @@
         });
 
         canvas.addEventListener('pointermove', (e) => {
+            if (activePointers.has(e.pointerId)) {
+                activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+            }
+
+            if (isPinching && activePointers.size === 2) {
+                const pts = Array.from(activePointers.values());
+                const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
+                const midX = (pts[0].x + pts[1].x) / 2;
+                const midY = (pts[0].y + pts[1].y) / 2;
+                if (lastPinchDist > 0) {
+                    applyZoom(state.zoom * (dist / lastPinchDist), midX, midY);
+                }
+                lastPinchDist = dist;
+                return;
+            }
+
             if (!isDragging) return;
             const dx = e.clientX - dragStartX;
             const dy = e.clientY - dragStartY;
@@ -828,9 +964,16 @@
             }
         });
 
-        canvas.addEventListener('pointerup', (e) => {
+        function handlePointerEnd(e) {
+            activePointers.delete(e.pointerId);
+            if (activePointers.size < 2) {
+                isPinching = false;
+                lastPinchDist = 0;
+            }
+
+            const wasDragging = isDragging;
             isDragging = false;
-            if (!pointerMoved && !state.isGameOver) {
+            if (wasDragging && !pointerMoved && !state.isGameOver) {
                 const coords = getGridCoords(e.clientX, e.clientY);
                 
                 if (state.mode === 'dig') {
@@ -875,6 +1018,27 @@
                     toggleFlag(coords.x, coords.y); 
                 }
             }
+        }
+
+        canvas.addEventListener('pointerup', handlePointerEnd);
+        canvas.addEventListener('pointercancel', handlePointerEnd);
+
+        // Mouse wheel zoom centered on cursor
+        canvas.addEventListener('wheel', (e) => {
+            e.preventDefault();
+            const factor = e.deltaY < 0 ? 1.12 : 0.89;
+            applyZoom(state.zoom * factor, e.clientX, e.clientY);
+        }, { passive: false });
+
+        // Keyboard zoom shortcuts (+, -, 0)
+        window.addEventListener('keydown', (e) => {
+            if (e.key === '+' || e.key === '=') {
+                applyZoom(state.zoom * 1.15);
+            } else if (e.key === '-' || e.key === '_') {
+                applyZoom(state.zoom * 0.87);
+            } else if (e.key === '0') {
+                applyZoom(1);
+            }
         });
 
         document.querySelectorAll('.mode-btn').forEach(btn => {
@@ -890,8 +1054,8 @@
                 state.coins -= BOAR_COST;
                 
                 const isTut = state.tutPhase === 2;
-                const bx = -state.cameraX;
-                const by = -state.cameraY;
+                const bx = -state.cameraX / state.zoom;
+                const by = -state.cameraY / state.zoom;
                 boars.push(new Boar(bx, by, isTut));
                 
                 if (isTut) setTutorialPhase(3);
@@ -931,6 +1095,7 @@
         function resetGame() {
             cellStates.clear();
             safeZones.clear();
+            playerFlags.clear();
             globalBoarReservations.clear();
             loots = [];
             boars = [];
@@ -943,6 +1108,7 @@
                 coins: 0,
                 cameraX: 0,
                 cameraY: 0,
+                zoom: 1,
                 isGameOver: false,
                 firstClick: true,
                 lastTime: performance.now(),
@@ -988,13 +1154,14 @@
             const halfW = canvas.width / 2;
             const halfH = canvas.height / 2;
             
-            const startCol = Math.floor((-halfW - state.cameraX) / CELL_SIZE);
-            const endCol = Math.floor((halfW - state.cameraX) / CELL_SIZE) + 1;
-            const startRow = Math.floor((-halfH - state.cameraY) / CELL_SIZE);
-            const endRow = Math.floor((halfH - state.cameraY) / CELL_SIZE) + 1;
+            const startCol = Math.floor((-halfW - state.cameraX) / (CELL_SIZE * state.zoom));
+            const endCol = Math.floor((halfW - state.cameraX) / (CELL_SIZE * state.zoom)) + 1;
+            const startRow = Math.floor((-halfH - state.cameraY) / (CELL_SIZE * state.zoom));
+            const endRow = Math.floor((halfH - state.cameraY) / (CELL_SIZE * state.zoom)) + 1;
 
             ctx.save();
             ctx.translate(halfW + state.cameraX, halfH + state.cameraY);
+            ctx.scale(state.zoom, state.zoom);
 
             ctx.textAlign = 'center';
             ctx.textBaseline = 'middle';
